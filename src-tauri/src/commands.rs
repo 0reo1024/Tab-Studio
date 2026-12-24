@@ -844,8 +844,7 @@ pub async fn live_enable(state: State<'_, AppState>, on: bool, recording: bool) 
 
 #[tauri::command]
 pub async fn live_recording(state: State<'_, AppState>, on: bool) -> CommandResult<()> {
-    state.audio.live_recording(on);
-    Ok(())
+    state.audio.live_recording(on)
 }
 
 #[tauri::command]
@@ -896,18 +895,26 @@ pub async fn live_replay_stop(state: State<'_, AppState>) -> CommandResult<()> {
 }
 
 #[tauri::command]
-pub async fn live_take_start(state: State<'_, AppState>, back: f64, label: String, extra: Value) -> CommandResult<Value> {
-    state.audio.live_take_start(back, &label, &extra)
+pub async fn live_take_start(state: State<'_, AppState>, back: f64, extra: Value) -> CommandResult<Value> {
+    state.audio.live_take_start(back, &extra)
+}
+
+#[tauri::command]
+pub async fn live_rewind_storage(state: State<'_, AppState>, clear_closed: bool) -> CommandResult<u64> {
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.live_rewind_storage(clear_closed)).await.map_err(text)?
 }
 
 #[tauri::command]
 pub async fn live_take_stop(state: State<'_, AppState>) -> CommandResult<Value> {
-    Ok(state.audio.live_take_stop())
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.live_take_stop()).await.map_err(text)?
 }
 
 #[tauri::command]
-pub async fn live_save(state: State<'_, AppState>, from: u64, to: u64, label: String, extra: Value) -> CommandResult<Value> {
-    state.audio.live_save(from, to, &label, &extra)
+pub async fn live_save(state: State<'_, AppState>, from: u64, to: u64, extra: Value) -> CommandResult<Value> {
+    let audio = state.audio.clone();
+    tauri::async_runtime::spawn_blocking(move || audio.live_save(from, to, &extra)).await.map_err(text)?
 }
 
 #[tauri::command]

@@ -17,6 +17,7 @@ use tabstudio_audio::device::{self, Backend, CoreSource, DeviceSpec};
 use tabstudio_audio::engine::{Command, Control, MAX_BLOCK};
 use tabstudio_audio::live::{InputTap, LiveMix, LiveStatus, Replay, ReplaySource, live_parts};
 use tabstudio_audio::nam::{NamAmp, NamStage, NamTone};
+use tabstudio_audio::desktop::DesktopCapture;
 use tabstudio_audio::recorder::{Recorder, RecorderConfig, Snapshot};
 
 use crate::audio::{AudioService, FxSpec, build_chain, send};
@@ -45,6 +46,12 @@ pub struct LiveConfig {
     pub disk_mb: u64,
     /// Record what was heard (amp/plugins) beside the DI.
     pub record_wet: bool,
+    /// Record the score as played into the backing ("伴奏") beside the DI.
+    pub record_score: bool,
+    /// Record the desktop's audio (other apps, not Tab Studio) into the backing.
+    pub record_desktop: bool,
+    /// The desktop's recording and history replay level (linear, 0..2).
+    pub desktop_gain: f32,
     /// Plugins on the monitor: "latency" (start one block behind, grow when lateness comes
     /// back) or "stable" (start where nothing dropped in tests, grow on any lateness).
     pub link_mode: String,
@@ -52,7 +59,7 @@ pub struct LiveConfig {
 
 impl Default for LiveConfig {
     fn default() -> Self {
-        LiveConfig { backend: "wasapi".into(), output: None, input: None, channel: 0, stereo: false, buffer: 128, input_db: 0.0, level: 1.0, monitor: true, disk_mb: 2048, record_wet: true, link_mode: "latency".into() }
+        LiveConfig { backend: "wasapi".into(), output: None, input: None, channel: 0, stereo: false, buffer: 128, input_db: 0.0, level: 1.0, monitor: true, disk_mb: 2048, record_wet: true, record_score: false, record_desktop: false, desktop_gain: 1.0, link_mode: "latency".into() }
     }
 }
 
@@ -420,9 +427,72 @@ pub struct LiveState {
     /// report, measured by live_ping (live-latency.json). Nano Cortex: 613 at every buffer.
     hidden: std::collections::BTreeMap<String, i64>,
     hidden_path: Option<PathBuf>,
+    /// The desktop audio: the open input's ring for it (while no capture runs), the capture
+    /// (holding that ring) and why it could not start.
+    desktop_ring: Option<rtrb::Producer<f32>>,
+    desktop: Option<DesktopCapture>,
+    desktop_rate: u32,
+    desktop_error: Option<String>,
+    desktop_retry: Option<std::time::Instant>,
 }
 
 impl LiveState {
+    /// Runs the desktop capture while the input is on, Rewind records and the setting
+    /// asks for it; stops it otherwise.
+    fn sync_desktop(&mut self) {
+        let want = self.enabled && self.recording && self.config.record_desktop;
+        if want && self.desktop.as_ref().is_some_and(DesktopCapture::finished) {
+            self.desktop_ring = self.desktop.take().map(DesktopCapture::stop);
+            self.desktop_error = Some("他アプリの音声取得が停止しました。".into());
+            self.desktop_retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        }
+        if want && self.desktop.is_none() {
+            if self.desktop_retry.is_some_and(|at| std::time::Instant::now() < at) {
+                return;
+            }
+            if let Some(ring) = self.desktop_ring.take() {
+                self.desktop_retry = None;
+                if ring.is_abandoned() {
+                    self.desktop_error = Some("楽器入力を一度オフにしてから再開してください。".into());
+                    return;
+                }
+                match DesktopCapture::start(ring, self.desktop_rate) {
+                    Ok(capture) => {
+                        self.desktop = Some(capture);
+                        self.desktop_error = None;
+                    }
+                    Err((e, ring)) => {
+                        self.desktop_ring = Some(ring);
+                        self.desktop_error = Some(e);
+                        self.desktop_retry = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                    }
+                }
+            }
+        } else if !want {
+            if let Some(capture) = self.desktop.take() {
+                self.desktop_ring = Some(capture.stop());
+            }
+            self.desktop_error = None;
+            self.desktop_retry = None;
+        }
+    }
+
+    /// Stops the capture and forgets the ring (the input it fed closed or reopened).
+    fn drop_desktop(&mut self) {
+        if let Some(capture) = self.desktop.take() {
+            capture.stop();
+        }
+        self.desktop_ring = None;
+        self.desktop_error = None;
+        self.desktop_retry = None;
+    }
+
+    fn store_backing(&self) {
+        if let Some(rec) = &self.recorder { rec.set_desktop_gain(self.config.desktop_gain); }
+        self.status.record_score.store(self.config.record_score, Ordering::Relaxed);
+        self.status.record_desktop.store(self.config.record_desktop, Ordering::Relaxed);
+        self.status.desktop_gain.store(self.config.desktop_gain.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+    }
     /// Keeps, per plugin, how many device blocks its live link grew to (saved when it changed).
     fn remember_delays(&mut self) {
         let block = self.link_block.max(1);
@@ -444,7 +514,7 @@ impl LiveState {
 
 impl Default for LiveState {
     fn default() -> Self {
-        LiveState { config: LiveConfig::default(), config_path: None, dir: None, takes: None, status: LiveStatus::new(), recorder: None, enabled: false, recording: false, links: Default::default(), externals: Vec::new(), nam_key: None, last_fx: None, asio_devices: None, learned: Default::default(), learned_path: None, link_block: 0, hidden: Default::default(), hidden_path: None }
+        LiveState { config: LiveConfig::default(), config_path: None, dir: None, takes: None, status: LiveStatus::new(), recorder: None, enabled: false, recording: false, links: Default::default(), externals: Vec::new(), nam_key: None, last_fx: None, asio_devices: None, learned: Default::default(), learned_path: None, link_block: 0, hidden: Default::default(), hidden_path: None, desktop_ring: None, desktop: None, desktop_rate: 48000, desktop_error: None, desktop_retry: None }
     }
 }
 
@@ -483,8 +553,10 @@ impl AudioService {
         let path = data.join("live.json");
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(config) = serde_json::from_str::<LiveConfig>(&text) {
-                live.status.record_wet.store(config.record_wet, Ordering::Relaxed);
+                // What was heard is always recorded (the setting is kept in live.json, unused).
+                live.status.record_wet.store(true, Ordering::Relaxed);
                 live.config = config;
+                live.store_backing();
             }
         }
         live.config_path = Some(path);
@@ -533,7 +605,7 @@ impl AudioService {
         };
         let parts = enabled.then(|| live_parts(status.clone(), keep, MAX_BLOCK, record_channels as usize));
         let (tap, rest) = match parts {
-            Some(p) => (Some(p.tap), Some((p.stage, p.dry, p.wet))),
+            Some(p) => (Some(p.tap), Some((p.stage, p.dry, p.wet, p.back, p.desktop_record, p.desktop))),
             None => (None, None),
         };
         let requests = {
@@ -550,8 +622,10 @@ impl AudioService {
         let now = r.device_state.opened();
         r.device = now.output_name.clone();
         let mut live = self.live();
+        let mut previous = None;
+        let mut attached = Ok(());
         match rest {
-            Some((stage, dry, wet)) => {
+            Some((stage, dry, wet, back, desktop_record, desktop)) => {
                 send(&mut r.control, Command::Live(Some(stage)))?;
                 send(&mut r.control, Command::LiveMix(live.config.mix()))?;
                 let channels = result.as_ref().map_or(0, |o| o.input_channels);
@@ -562,10 +636,10 @@ impl AudioService {
                 // The rings just made carry `record_channels`: a recorder for another layout
                 // (or rate) starts over.
                 if live.recorder.as_ref().is_some_and(|rec| rec.rate() != rate || rec.channels() != record_channels) {
-                    if let Some(rec) = live.recorder.as_ref() {
-                        rec.stop_take();
+                    if let Some(mut rec) = live.recorder.take() {
+                        rec.detach();
+                        previous = rec.detach_take();
                     }
-                    live.recorder = None;
                 }
                 if live.recorder.is_none() {
                     let dir = live.dir.clone().ok_or("録音フォルダが設定されていません。")?;
@@ -573,17 +647,29 @@ impl AudioService {
                     live.recorder = Some(Recorder::new(RecorderConfig { dir, takes, rate, channels: record_channels, history_seconds: 300, segment_seconds: 300, disk_cap: live.config.disk_mb.max(100) * 1024 * 1024 }));
                 }
                 let clock_status = r.status.clone();
+                let desktop_gain = live.config.desktop_gain;
                 if let Some(rec) = live.recorder.as_mut() {
-                    rec.attach(dry, wet, Box::new(move || clock_status.playing().then(|| clock_status.position())));
+                    rec.set_desktop_gain(desktop_gain);
+                    attached = rec.try_attach_sources(dry, wet, back, desktop_record, Box::new(move || clock_status.playing().then(|| clock_status.position())));
                 }
+                // The desktop capture feeds the new stage.
+                live.drop_desktop();
+                live.desktop_ring = Some(desktop);
+                live.desktop_rate = rate;
+                live.sync_desktop();
             }
             None => {
+                live.drop_desktop();
                 send(&mut r.control, Command::Live(None))?;
                 if let Some(rec) = live.recorder.as_mut() {
                     rec.detach();
                 }
             }
         }
+        drop(live);
+        drop(running);
+        if let Some(finish) = previous { finish()?; }
+        attached?;
         result
     }
 
@@ -596,8 +682,13 @@ impl AudioService {
             let changed = old.backend != config.backend || old.output != config.output || old.input != config.input || old.buffer != config.buffer || old.stereo != config.stereo;
             let links_changed = old.link_mode != config.link_mode;
             live.config = config.clone();
+            if let Some(rec) = live.recorder.as_ref() {
+                rec.set_disk_cap(config.disk_mb.max(100).saturating_mul(1024 * 1024));
+            }
             live.status.channel.store(config.channel, Ordering::Relaxed);
-            live.status.record_wet.store(config.record_wet, Ordering::Relaxed);
+            live.status.record_wet.store(true, Ordering::Relaxed);
+            live.store_backing();
+            live.sync_desktop();
             (changed, live.config_path.clone(), links_changed)
         };
         if let Some(path) = path {
@@ -642,6 +733,8 @@ impl AudioService {
             live.recording = recording;
             live.status.recording.store(recording && on, Ordering::Relaxed);
             if live.enabled == on {
+                live.sync_desktop();
+                drop(live);
                 return Ok(self.live_status());
             }
             live.enabled = on;
@@ -660,16 +753,18 @@ impl AudioService {
     }
 
     /// The "liveRecording" setting changed.
-    pub fn live_recording(&self, on: bool) {
+    pub fn live_recording(&self, on: bool) -> Result<(), String> {
         let mut live = self.live();
         live.recording = on;
         let enabled = live.enabled;
         live.status.recording.store(on && enabled, Ordering::Relaxed);
+        live.sync_desktop();
         if !on {
-            if let Some(rec) = live.recorder.as_ref() {
-                rec.stop_take();
-            }
+            let job = live.recorder.as_ref().and_then(Recorder::detach_take);
+            drop(live);
+            if let Some(finish) = job { finish()?; }
         }
+        Ok(())
     }
 
     /// Meters, delays and recorder state for the panel (polled while it is open).
@@ -682,6 +777,8 @@ impl AudioService {
         let mut live = self.live();
         // Polled while the input is on: what the links grew to is kept for next time.
         live.remember_delays();
+        // Both foreground and background status polls supervise the loopback worker.
+        live.sync_desktop();
         let s = &live.status;
         let rate = opened.as_ref().map_or(48000, |o| o.sample_rate) as f64;
         let stats = opened.as_ref().map(|o| o.stats.clone());
@@ -720,6 +817,11 @@ impl AudioService {
             "take": live.recorder.as_ref().and_then(|r| r.take_start()),
             "replay": s.replay_position(),
             "error": live.recorder.as_ref().and_then(|r| r.last_error()),
+            "desktopError": live.desktop_error.clone(),
+            "desktopActive": live.desktop.is_some(),
+            "desktopRetrying": live.desktop_retry.is_some(),
+            "desktopRequested": live.config.record_desktop,
+            "scoreRequested": live.config.record_score,
             "deviceLost": lost,
             "deviceTaken": taken,
             "deviceNotice": notice,
@@ -917,7 +1019,7 @@ impl AudioService {
     /// the app then starts from the returned position (where it was when this was
     /// recorded); both begin on the same engine block.
     pub fn live_replay(&self, from: u64, to: u64, looping: bool, source: &str, with_song: bool) -> Result<Value, String> {
-        let (Snapshot { origin, dry, dry_r, wet }, song) = {
+        let (Snapshot { origin, dry, dry_r, wet, back, desktop }, song) = {
             let live = self.live();
             let rec = live.recorder.as_ref().ok_or("まだ録音がありません。")?;
             (rec.snapshot(from, to), if with_song { rec.song_at(from) } else { None })
@@ -933,7 +1035,9 @@ impl AudioService {
             _ if peak(&wet) < 1e-4 && peak(&dry).max(peak(&dry_r)) > 1e-4 => ReplaySource::Dry,
             _ => ReplaySource::Wet,
         };
-        let replay = Box::new(Replay { dry, dry_r, wet, origin, position: 0, looping, source, gain: 1.0, wait_for_song: song.is_some() });
+        // The backing plays along, except with the score playing live (it may hold the score).
+        let back = if song.is_some() { Vec::new() } else { back };
+        let replay = Box::new(Replay { dry, dry_r, wet, back, desktop, origin, position: 0, looping, source, gain: 1.0, wait_for_song: song.is_some() });
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let r = running.as_mut().ok_or("音声エンジンが起動していません。")?;
         // The score's tick there (the app seeks its own cursor and starts it).
@@ -968,7 +1072,7 @@ impl AudioService {
     }
 
     /// Starts a take reaching `back_seconds` into the past; it grows until live_take_stop.
-    pub fn live_take_start(&self, back_seconds: f64, label: &str, extra: &Value) -> Result<Value, String> {
+    pub fn live_take_start(&self, back_seconds: f64, extra: &Value) -> Result<Value, String> {
         let meta = self.take_meta(extra);
         let live = self.live();
         let rec = live.recorder.as_ref().ok_or("まだ録音がありません。")?;
@@ -976,24 +1080,36 @@ impl AudioService {
             return Err("常時録音がオフです（設定→楽器入力）。".into());
         }
         let back = (back_seconds.clamp(0.0, 300.0) * rec.rate() as f64) as u64;
-        let path = rec.start_take(back, label, &meta)?;
+        let path = rec.start_take(back, &meta)?;
         Ok(json!({"path": path}))
     }
 
-    pub fn live_take_stop(&self) -> Value {
+    pub fn live_rewind_storage(&self, clear_closed: bool) -> Result<u64, String> {
         let live = self.live();
-        match live.recorder.as_ref().and_then(|r| r.stop_take()) {
-            Some((path, frames)) => json!({"path": path, "seconds": frames as f64 / live.recorder.as_ref().map_or(48000, |r| r.rate()) as f64}),
-            None => Value::Null,
-        }
+        match live.recorder.as_ref() {
+            Some(rec) => rec.rewind_storage(clear_closed),
+            None => Recorder::offline_rewind_storage(live.dir.as_deref().ok_or("録音フォルダが設定されていません。")?, clear_closed),
+        }.map_err(|e| e.to_string())
+    }
+
+    pub fn live_take_stop(&self) -> Result<Value, String> {
+        let live = self.live();
+        let Some(rec) = live.recorder.as_ref() else { return Ok(Value::Null) };
+        let rate = rec.rate();
+        let Some(finish) = rec.detach_take() else { return Ok(Value::Null) };
+        drop(live);
+        let (path, frames) = finish()?;
+        Ok(json!({"path": path, "seconds": frames as f64 / rate as f64}))
     }
 
     /// Saves [from, to) as a take.
-    pub fn live_save(&self, from: u64, to: u64, label: &str, extra: &Value) -> Result<Value, String> {
+    pub fn live_save(&self, from: u64, to: u64, extra: &Value) -> Result<Value, String> {
         let meta = self.take_meta(extra);
         let live = self.live();
         let rec = live.recorder.as_ref().ok_or("まだ録音がありません。")?;
-        let path = rec.save_range(from, to, label, &meta)?;
+        let save = rec.prepare_save(from, to, &meta)?;
+        drop(live);
+        let path = save()?;
         Ok(json!({"path": path}))
     }
 
@@ -1004,13 +1120,26 @@ impl AudioService {
         Ok(dir)
     }
 
-    /// Saved takes, newest first.
+    /// Saved takes, newest first. Listing never creates or moves any files.
     pub fn live_takes(&self) -> Result<Value, String> {
-        let dir = self.live_takes_dir()?;
-        let mut takes: Vec<(String, Value)> = std::fs::read_dir(&dir)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
+        let dir = self.live().takes.clone().ok_or("録音フォルダが設定されていません。")?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!([])),
+            Err(error) => return Err(error.to_string()),
+        };
+        // Each take has a folder of its own (anything left loose is listed too).
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()));
+            } else {
+                files.push(path);
+            }
+        }
+        let mut takes: Vec<(String, Value)> = files
+            .into_iter()
             .filter(|p| p.to_string_lossy().ends_with(" DI.wav"))
             .map(|p| {
                 let meta = std::fs::read_to_string(p.with_extension("json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
@@ -1025,17 +1154,44 @@ impl AudioService {
     /// Stops the recorder thread before the engine goes away.
     pub fn live_shutdown(&self) {
         let mut live = self.live();
-        if let Some(rec) = live.recorder.as_mut() {
-            rec.stop_take();
-            rec.detach();
-        }
+        let recorder = live.recorder.take();
+        live.drop_desktop();
         live.enabled = false;
+        drop(live);
+        if let Some(mut rec) = recorder {
+            rec.detach();
+            if let Err(error) = rec.stop_take() { eprintln!("{error}"); }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_takes_leaves_loose_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = AudioService::default();
+        let path = dir.path().join("20261014-120000 DI.wav");
+        std::fs::write(&path, b"untouched").unwrap();
+        engine.set_live_dirs(dir.path(), dir.path().to_owned());
+        let takes = engine.live_takes().unwrap();
+        assert_eq!(takes.as_array().unwrap().len(), 1);
+        assert_eq!(takes[0]["path"], json!(path));
+        assert_eq!(std::fs::read(path).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn listing_takes_does_not_create_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let takes = dir.path().join("not-created");
+        let engine = AudioService::default();
+        engine.set_live_dirs(dir.path(), takes.clone());
+
+        assert_eq!(engine.live_takes().unwrap(), json!([]));
+        assert!(!takes.exists());
+    }
 
     #[test]
     fn a_partial_or_old_config_fills_in_defaults_and_maps_to_a_device_spec() {

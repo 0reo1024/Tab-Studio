@@ -1,11 +1,12 @@
 import './live-input.css';
+import {recordingLabel} from './live-input-model';
 import type {EngineHost,NativeEngine} from './audio/native-engine';
 import type {NativeFxAPI,NativePlugin} from './platform/bridge';
 import {joinFrame} from './platform/frame';
 import {readNamLibrary,type NamModel} from './nam-library';
 import {detectPitch,noteOf,steady} from './tuner';
 import {namOutputLevel} from './mixer-state';
-import {type LiveChain,type LiveConfig,type LiveDevice,type LiveOverview,type LiveStatus,HISTORY_SECONDS,bufferChoices,channelChoices,readChannel,agoLabel,defaultTone,dropsLabel,durationLabel,engineTone,frameAt,latencyLabel,meterFill,peakDb,phraseAt,readChain,selection,songAt,viewRange,xAt} from './live-input-model';
+import {type LiveChain,type LiveConfig,type LiveDevice,type LiveOverview,type LiveStatus,HISTORY_SECONDS,bufferChoices,channelChoices,readChannel,agoLabel,defaultTone,durationLabel,engineTone,frameAt,meterFill,peakDb,phraseAt,readChain,selection,songAt,takeTitle,viewRange,xAt} from './live-input-model';
 
 /** The instrument input panel (Tauri, native engine): device and channel, meters, the
  * monitor chain (NAM amp + VST3 plugins), the last five minutes as a timeline to listen
@@ -20,55 +21,118 @@ type Options={
  song:{pause:()=>Promise<void>;play:(tick:number)=>void};
  message:(text:string)=>void;
 };
-const CHAIN_KEY='tabstudio-live-chain',ON_KEY='tabstudio-live-on',A4_KEY='tabstudio-tuner-a4';
+const CHAIN_KEY='tabstudio-live-chain',ON_KEY='tabstudio-live-on',A4_KEY='tabstudio-tuner-a4',HEIGHT_KEY='tabstudio-live-height';
 const store={get:(k:string)=>{try{return localStorage.getItem(k);}catch{return null;}},set:(k:string,v:string|null)=>{try{if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch{}}};
 const esc=(s:string)=>s.replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
 
 export class LiveInputPanel{
  private dialog:HTMLDialogElement;private pill:HTMLButtonElement;
+ private stopDesktop=document.createElement('button');
  private config:LiveConfig|undefined;private devices:LiveDevice[]=[];private asio=false;
  private status:LiveStatus|undefined;private overview:LiveOverview|undefined;private drawn:[number,number]=[0,0];
  private chain:LiveChain=readChain(store.get(CHAIN_KEY));private ids=new Map<number,string>();private norm=0;
  private models:NamModel[]=[];private plugins:NativePlugin[]=[];
  private selected:[number,number]|null=null;private drag:{from:number;x:number}|null=null;
+ private levelTimer=0;private levelSync:Promise<void>|null=null;
  private timers:number[]=[];private background=0;private tuner=0;private tunerBusy=false;private readings:number[]=[];private busy=false;private songPlaying=false;private lost:string|null=null;
  constructor(private o:Options){
   this.dialog=document.createElement('dialog');this.dialog.id='live-input';this.dialog.className='live-input';this.dialog.setAttribute('aria-labelledby','live-title');
-  this.dialog.innerHTML=`<header><h2 id="live-title">楽器入力</h2><span class="live-rec" id="live-rec"></span><button type="button" class="live-close" id="live-close" aria-label="閉じる">×</button></header>
-<div class="live-body">
-<section class="live-device"><span class="asio-notice live-asio" title="ASIO is a registered trademark of Steinberg Media Technologies GmbH."><img src="asio/asio-compatible.svg" alt="ASIO Compatible" width="40" height="37"><small>ASIO is a registered trademark of<br>Steinberg Media Technologies GmbH.</small></span><label>方式<select id="live-backend"><option value="asio">ASIO</option><option value="wasapi">WASAPI（共有）</option></select></label>
-<label>出力 / ドライバ<select id="live-output"></select></label><label id="live-input-row">入力デバイス<select id="live-input-device"></select></label>
-<label title="2つ組（3+4 など）を選ぶとステレオで録音します（モニタとアンプは最初のチャンネル）。切り替えると直近5分の録音は消えます。">入力チャンネル<select id="live-channel"></select></label><label id="live-buffer-row">バッファ<select id="live-buffer"></select></label>
-<label title="遅延優先：プラグインの遅れを最小から始め、遅れがくり返すときだけ広げます（たまにプツッと鳴ることがあります）。安定優先：余裕を持って始め、遅れが1回でも出たら広げます。">プラグイン<select id="live-link-mode"><option value="latency">遅延優先</option><option value="stable">安定優先</option></select></label>
-<button type="button" id="live-toggle" class="primary">入力をオン</button></section>
-<p class="live-note" id="live-note"></p><button type="button" id="live-reconnect" hidden title="別のアプリにASIOドライバを渡したあと、こちらで使い直します（そのアプリの音は止まります）。">もう一度つなぐ</button>
-<section class="live-levels"><div class="live-meter" title="入力レベル"><span>入力</span><meter id="live-in-meter" min="0" max="1" low="0.7" high="0.9" optimum="0.5"></meter><output id="live-in-db">-∞</output></div>
-<label>入力ゲイン<input id="live-gain" type="range" min="-20" max="30" step="0.5"><output id="live-gain-out"></output></label>
-<label class="live-check"><input id="live-monitor" type="checkbox">モニタ</label><label>音量<input id="live-level" type="range" min="0" max="1.5" step="0.01"></label>
-<div class="live-meter" title="モニタ出力"><span>出力</span><meter id="live-out-meter" min="0" max="1" low="0.7" high="0.9" optimum="0.5"></meter></div></section>
-<div class="live-latency-row"><p class="live-latency" id="live-latency"></p><button type="button" id="live-ping" title="出力（ヘッドホン端子など）から楽器入力へケーブルをつなぐと、実際の往復遅延を測れます。小さなクリック音が5回鳴ります。測った値は機器ごとに覚え、遅延表示に使います。">遅延を実測…</button><output id="live-ping-out"></output></div>
-<section class="live-chain"><div class="live-amp"><label>アンプ（NAM）<select id="live-nam"></select></label>
-<label>Bass<input id="live-bass" type="range" min="-12" max="12" step="0.5"></label><label>Mid<input id="live-mid" type="range" min="-12" max="12" step="0.5"></label><label>Treble<input id="live-treble" type="range" min="-12" max="12" step="0.5"></label><label>Out<input id="live-out" type="range" min="-30" max="12" step="0.5"></label><label class="live-check"><input id="live-cab" type="checkbox">キャビネット</label></div>
-<div class="live-plugins"><span>プラグイン</span><ol id="live-plugin-list"></ol><select id="live-plugin-add"><option value="">＋ VST3 を追加…</option></select></div></section>
-<section class="live-timeline"><div class="live-timeline-head"><strong>直近5分</strong><span id="live-sel"></span><button type="button" id="live-tuner-open" aria-pressed="false" title="入力した楽器の音程を表示します">チューナー</button><label class="live-check" title="オフにするとDI（素の音）だけを録音します"><input id="live-wet" type="checkbox">聴いた音も録音</label></div>
+  this.dialog.innerHTML=`<div id="live-resize" class="live-resize" role="separator" tabindex="0" aria-orientation="horizontal" aria-controls="live-body" aria-label="楽器入力ウィンドウの高さ" title="上下にドラッグして高さを調整"></div><header><h2 id="live-title">楽器入力</h2><span class="live-rec" id="live-rec"></span><button type="button" class="live-close" id="live-close" aria-label="閉じる">×</button></header>
+<div class="live-body" id="live-body">
+<section class="live-device live-card"><div class="live-card-head"><h3>オーディオ</h3><button type="button" id="live-toggle" class="primary">入力をオン</button></div>
+<div class="live-fields"><label>方式<span class="live-backend-row"><select id="live-backend"><option value="asio">ASIO</option><option value="wasapi">WASAPI（共有）</option></select><img class="live-asio-logo" src="asio/asio-compatible.svg" alt="ASIO Compatible" width="22" height="20" title="ASIO is a registered trademark of Steinberg Media Technologies GmbH."></span></label><label>出力 / ドライバ<select id="live-output"></select></label><label id="live-input-row">入力デバイス<select id="live-input-device"></select></label><label title="2つ組（3+4 など）を選ぶとステレオで録音します（モニタとアンプは最初のチャンネル）。切り替えると直近5分の録音は消えます。">入力チャンネル<select id="live-channel"></select></label><label id="live-buffer-row">バッファ<select id="live-buffer"></select></label><label title="遅延優先：プラグインの遅れを最小から始め、遅れがくり返すときだけ広げます（たまにプツッと鳴ることがあります）。安定優先：余裕を持って始め、遅れが1回でも出たら広げます。">プラグイン<select id="live-link-mode"><option value="latency">遅延優先</option><option value="stable">安定優先</option></select></label></div><p class="live-note" id="live-note"></p><button type="button" id="live-reconnect" hidden title="別のアプリにASIOドライバを渡したあと、こちらで使い直します（そのアプリの音は止まります）。">もう一度つなぐ</button></section>
+<section class="live-levels live-card"><div class="live-card-head"><h3>レベル</h3><label class="live-check"><input id="live-monitor" type="checkbox">モニタ</label></div>
+<div class="live-level-grid"><div class="live-meter" title="入力レベル"><span>入力</span><meter id="live-in-meter" min="0" max="1" low="0.7" high="0.9" optimum="0.5"></meter><output id="live-in-db">-∞</output></div><label>入力ゲイン<input id="live-gain" type="range" min="-20" max="30" step="0.5"><output id="live-gain-out"></output></label><label>モニタ音量<input id="live-level" type="range" min="0" max="1.5" step="0.01"></label><div class="live-meter" title="モニタ出力"><span>出力</span><meter id="live-out-meter" min="0" max="1" low="0.7" high="0.9" optimum="0.5"></meter></div></div>
+<div class="live-latency-row"><button type="button" id="live-ping" title="出力（ヘッドホン端子など）から楽器入力へケーブルをつなぐと、実際の往復遅延を測れます。小さなクリック音が5回鳴ります。測った値は機器ごとに覚え、遅延表示に使います。">遅延を実測…</button><output id="live-ping-out"></output><p class="live-latency" id="live-latency"></p></div></section>
+<section class="live-chain live-card"><div class="live-card-head"><h3>アンプ</h3></div><div class="live-amp"><label>NAM<select id="live-nam"></select></label><div class="live-tones"><label>Bass<input id="live-bass" type="range" min="-12" max="12" step="0.5"></label><label>Mid<input id="live-mid" type="range" min="-12" max="12" step="0.5"></label><label>Treble<input id="live-treble" type="range" min="-12" max="12" step="0.5"></label><label>Out<input id="live-out" type="range" min="-30" max="12" step="0.5"></label></div><label class="live-check"><input id="live-cab" type="checkbox">キャビネット</label></div>
+<div class="live-plugins"><span class="live-sub">プラグイン</span><ol id="live-plugin-list"></ol><select id="live-plugin-add"><option value="">＋ VST3 を追加…</option></select></div></section>
+<section class="live-timeline"><div class="live-timeline-head"><strong>録音</strong><span id="live-sel"></span><button type="button" id="live-tuner-open" aria-pressed="false" title="入力した楽器の音程を表示します">チューナー</button></div>
+<div class="live-sources"><span class="live-row-label" title="楽器と一緒に「伴奏」ファイルへ録音する音">伴奏</span><label class="live-check" title="再生した譜面の音（バッキング・メトロノームを含む）を「伴奏」ファイルに録音します"><input id="live-score" type="checkbox">譜面の音</label><label class="live-check" title="他のアプリの音（動画・配信など。Tab Studio自身の音は除く）を「伴奏」ファイルに録音します"><input id="live-desktop" type="checkbox">デスクトップの音</label><label class="live-desktop-gain" title="デスクトップの音量（録音済みの再生と選択範囲の保存にも反映します）">デスクトップ音量<input id="live-desktop-gain" type="range" min="0" max="2" step="0.01"><output id="live-desktop-gain-out"></output></label></div>
 <div class="live-tuner" id="live-tuner" hidden><div class="tuner-note"><strong id="tuner-note">–</strong><small id="tuner-octave"></small></div>
 <div class="tuner-meter"><div class="tuner-scale" aria-hidden="true"><span class="tuner-tick" style="left:0">-50</span><span class="tuner-tick" style="left:25%">-25</span><span class="tuner-tick tuner-zero" style="left:50%">0</span><span class="tuner-tick" style="left:75%">+25</span><span class="tuner-tick" style="left:100%">+50</span><span class="tuner-needle" id="tuner-needle"></span></div>
 <p class="tuner-read"><output id="tuner-cents"></output><output id="tuner-hz"></output></p></div>
 <label class="tuner-a4">基準 A4<select id="tuner-a4">${[432,436,437,438,439,440,441,442,443,444,445,446].map(n=>`<option value="${n}">${n} Hz</option>`).join('')}</select></label></div>
 <canvas id="live-canvas" height="120" aria-label="直近5分の波形。ドラッグで範囲を選択、クリックでそこから再生、ダブルクリックでフレーズを選択"></canvas>
-<div class="live-transport"><button type="button" id="live-play">▶ 再生</button><button type="button" id="live-stop">■ 停止</button><label class="live-check"><input id="live-loop" type="checkbox">ループ</label>
-<label>音<select id="live-source"><option value="wet">聴いた音</option><option value="dry">DI（素の音）</option><option value="reamp">DIを今のアンプで</option></select></label><label class="live-check" title="録音したとき譜面を再生していた位置から、譜面も一緒に鳴らします"><input id="live-song" type="checkbox">譜面も一緒に</label>
-<span class="live-spacer"></span><button type="button" id="live-save">選択範囲を保存</button><select id="live-back"><option value="30">30秒前から</option><option value="60" selected>1分前から</option><option value="120">2分前から</option><option value="300">5分前から</option></select><button type="button" id="live-take">保存を開始</button><button type="button" id="live-folder">保存フォルダ</button></div></section>
+<div class="live-transport"><div class="live-row"><span class="live-row-label">再生</span><button type="button" id="live-play">▶ 再生</button><button type="button" id="live-stop">■ 停止</button><label class="live-check"><input id="live-loop" type="checkbox">ループ</label>
+<label>音<select id="live-source"><option value="wet">聴いた音</option><option value="dry">DI（素の音）</option><option value="reamp">DIを今のアンプで</option></select></label><label class="live-check" title="録音したとき譜面を再生していた位置から、譜面も一緒に鳴らします"><input id="live-song" type="checkbox">譜面も一緒に</label></div>
+<div class="live-row"><span class="live-row-label">保存</span><button type="button" id="live-save">選択範囲を保存</button><span class="live-divider" aria-hidden="true"></span><select id="live-back" aria-label="さかのぼる長さ"><option value="30">30秒前から</option><option value="60" selected>1分前から</option><option value="120">2分前から</option><option value="300">5分前から</option></select><button type="button" id="live-take">保存を開始</button><span class="live-spacer"></span><button type="button" id="live-folder">保存フォルダ</button></div></div></section>
+<details class="live-takes" id="live-storage"><summary>Rewind のディスク使用量と削除</summary>
+<p>直近5分のメモリ上の履歴とは別に、録音はディスクにも自動保存されます。容量の上限はファイルの切り替え時と録音終了時に適用されます。</p>
+<output id="live-storage-size"></output>
+<button type="button" id="live-storage-refresh">更新</button>
+<button type="button" id="live-storage-clear">過去の録音を削除…</button>
+<div id="live-storage-confirm" hidden><p>書き込みを終えた Rewind の録音ファイルをすべて削除しますか？ 元には戻せません。書き込み中の録音、メモリ上の履歴、保存したテイクは残ります。</p>
+<button type="button" id="live-storage-cancel">キャンセル</button>
+<button type="button" id="live-storage-delete">削除する</button></div></details>
 <details class="live-takes" id="live-takes"><summary>保存したテイク</summary><ul id="live-take-list"></ul></details>
 </div>`;
   document.body.append(this.dialog);
+  this.wireResize();
   this.pill=document.createElement('button');this.pill.type='button';this.pill.className='live-pill';this.pill.hidden=true;this.pill.title='楽器入力を開く';this.pill.onclick=()=>this.open();document.body.append(this.pill);
+  const group=document.createElement('div');group.className='live-pill-group';
+  const stop=this.stopDesktop;stop.type='button';stop.hidden=true;stop.textContent='他アプリ音だけ停止';
+  stop.onclick=()=>this.run(async()=>{
+   stop.disabled=true;
+   try{
+    await this.configure({recordDesktop:false});
+    this.status=await this.invoke<LiveStatus>('live_status');this.updatePill();
+   }finally{stop.disabled=false;}
+  });
+  group.append(this.pill,stop);document.body.append(group);
   this.wire();
  }
  private $<T extends HTMLElement=HTMLElement>(id:string){return this.dialog.querySelector<T>('#'+id)!;}
  private invoke<T>(command:string,args?:Record<string,unknown>){return this.o.host.invoke<T>(command,args);}
  private fail(e:unknown){const text=e instanceof Error?e.message:String(e);this.$('live-note').textContent=text;this.o.message(`楽器入力：${text}`);}
  private run(task:()=>Promise<unknown>){void task().catch(e=>this.fail(e));}
+
+ private wireResize(){
+  const handle=this.$('live-resize');
+  const bounds=()=>{const style=getComputedStyle(this.dialog);return [parseFloat(style.minHeight),parseFloat(style.maxHeight)] as const;};
+  // The dialog is bottom-anchored; moving its upper edge up increases its height.
+  let drag:{id:number;y:number;height:number;previous:string}|null=null;
+  const measure=()=>Math.round(this.dialog.getBoundingClientRect().height);
+  const sync=()=>{
+   if(!this.dialog.open)return;
+   const [min,max]=bounds();
+   handle.setAttribute('aria-valuemin',String(min));handle.setAttribute('aria-valuemax',String(max));
+   handle.setAttribute('aria-valuenow',String(measure()));
+  };
+  const setHeight=(height:number)=>{
+   const [min,max]=bounds();
+   this.dialog.style.height=Math.min(max,Math.max(min,Math.round(height)))+'px';sync();
+  };
+  const save=()=>store.set(HEIGHT_KEY,this.dialog.style.height);
+  const finish=(restore:boolean)=>{
+   if(!drag)return;
+   const {id,previous}=drag;drag=null;handle.classList.remove('dragging');
+   if(restore){this.dialog.style.height=previous;sync();}
+   else if(previous!==this.dialog.style.height)save();
+   if(handle.hasPointerCapture(id))handle.releasePointerCapture(id);
+  };
+  const saved=store.get(HEIGHT_KEY);
+  if(saved&&/^[1-9][0-9]{0,4}px$/.test(saved))this.dialog.style.height=saved;
+  new ResizeObserver(sync).observe(this.dialog);
+  window.addEventListener('resize',sync);
+  handle.onpointerdown=e=>{
+   if(e.button!==0||!e.isPrimary||drag)return;
+   e.preventDefault();handle.setPointerCapture(e.pointerId);handle.classList.add('dragging');
+   drag={id:e.pointerId,y:e.clientY,height:measure(),previous:this.dialog.style.height};
+  };
+  handle.onpointermove=e=>{
+   if(drag?.id===e.pointerId&&e.clientY!==drag.y)setHeight(drag.height+drag.y-e.clientY);
+   else if(drag?.id===e.pointerId&&this.dialog.style.height!==drag.previous){this.dialog.style.height=drag.previous;sync();}
+  };
+  handle.onpointerup=e=>{if(drag?.id===e.pointerId)finish(false);};
+  handle.onpointercancel=handle.onlostpointercapture=e=>{if(drag?.id===e.pointerId)finish(true);};
+  this.dialog.addEventListener('close',()=>finish(true));
+  handle.onkeydown=e=>{
+   const [min,max]=bounds(),step=e.shiftKey?60:16,current=measure();
+   const height=e.key==='ArrowUp'?current+step:e.key==='ArrowDown'?current-step:e.key==='Home'?min:e.key==='End'?max:null;
+   if(height===null)return;
+   e.preventDefault();e.stopPropagation();setHeight(height);save();
+  };
+ }
 
  /** Opens the panel (starting the engine and reading the devices). */
  open(){
@@ -78,6 +142,8 @@ export class LiveInputPanel{
  }
  /** Closing the panel also stops listening back (and the score started with it). */
  close(){
+  this.$<HTMLDetailsElement>('live-storage').open=false;
+  this.$('live-storage-confirm').hidden=true;
   this.dialog.close();this.stopPolling();this.stopTuner();this.updatePill();
   if(!this.status)return;const withSong=this.songPlaying&&this.status.replay!==null;this.songPlaying=false;
   this.run(async()=>{await this.invoke('live_replay_stop');if(withSong)await this.o.song.pause();});
@@ -125,7 +191,7 @@ export class LiveInputPanel{
   this.$<HTMLSelectElement>('live-link-mode').value=c.linkMode??'latency';
   this.$('live-buffer').innerHTML=sizes.map(({frames:n,usable})=>`<option value="${n}"${n===c.buffer?' selected':''}${usable?'':' disabled'}>${n}（${(n/48).toFixed(1)} ms）${usable?'':' ・このドライバでは使えません'}</option>`).join('');
   this.$<HTMLInputElement>('live-gain').value=String(c.inputDb);this.$('live-gain-out').textContent=`${c.inputDb>0?'+':''}${c.inputDb} dB`;
-  this.$<HTMLInputElement>('live-monitor').checked=c.monitor;this.$<HTMLInputElement>('live-wet').checked=c.recordWet!==false;this.$<HTMLInputElement>('live-level').value=String(c.level);
+  this.$<HTMLInputElement>('live-monitor').checked=c.monitor;this.$<HTMLInputElement>('live-score').checked=!!c.recordScore;this.$<HTMLInputElement>('live-desktop').checked=!!c.recordDesktop;this.$<HTMLInputElement>('live-desktop-gain').value=String(c.desktopGain??1);this.$('live-desktop-gain-out').textContent=`${Math.round((c.desktopGain??1)*100)}%`;this.$<HTMLInputElement>('live-level').value=String(c.level);
   this.$('live-note').textContent=this.status?.deviceLost??this.status?.deviceNotice??this.defaultNote();
  }
  private defaultNote(){return this.config?.backend==='wasapi'?'WASAPI（共有）は遅延が大きめです（約40 ms）。練習にはASIOをおすすめします。':'';}
@@ -135,6 +201,14 @@ export class LiveInputPanel{
   const r=await this.invoke<{devices:LiveDevice[]}>('live_devices');
   if(JSON.stringify(r.devices)===JSON.stringify(this.devices)||this.dialog.querySelector('.live-device')!.contains(document.activeElement))return;
   this.devices=r.devices;this.renderDevice();
+ }
+ private async flushLevels(){
+  if(this.levelTimer){
+   window.clearTimeout(this.levelTimer);this.levelTimer=0;
+   const previous=this.levelSync;
+   this.levelSync=(async()=>{await previous;await this.configure({});})();
+  }
+  const task=this.levelSync;if(task){await task;if(this.levelSync===task)this.levelSync=null;}
  }
  private async configure(next:Partial<LiveConfig>){
   if(!this.config)return;const before=this.config;this.config={...before,...next};
@@ -147,10 +221,11 @@ export class LiveInputPanel{
    if(on&&this.config)await this.invoke('live_configure',{config:this.config});
    this.status=await this.invoke<LiveStatus>('live_enable',{on,recording:this.o.recording()});
    store.set(ON_KEY,on?'1':null);
+   this.updatePill();
+   if(on&&!this.dialog.open)this.startBackground();
    if(on)await this.applyChain();
    this.$('live-note').textContent=this.status.fallback?`設定したデバイスを開けなかったため既定の出力を使っています：${this.status.fallback}`:'';
   }finally{this.busy=false;button.disabled=false;this.render();this.updatePill();}
-  if(on&&!this.dialog.open)this.startBackground();
  }
 
  // The monitor chain.
@@ -209,22 +284,23 @@ export class LiveInputPanel{
  private updatePill(){
   const s=this.status,on=!!s?.enabled;this.pill.hidden=!on||this.dialog.open;
   // Always-on recording is "Rewind" (the last five minutes to go back to), shown without alarm red.
-  this.pill.textContent=s?.recording?(s.take!==null?'⟲ Rewind ・ テイク保存中':'⟲ Rewind'):'楽器入力';this.pill.classList.toggle('recording',!!s?.recording);
+  this.pill.textContent=s?recordingLabel(s):'楽器入力';this.pill.classList.toggle('recording',!!s?.recording);
+  this.stopDesktop.hidden=this.pill.hidden||!(s?.desktopRequested||s?.desktopActive);
  }
  private render(){
   const s=this.status;if(!s)return;const on=s.enabled;
   const toggle=this.$<HTMLButtonElement>('live-toggle');toggle.textContent=on?'入力をオフ':'入力をオン';toggle.classList.toggle('primary',!on);
-  const rec=this.$('live-rec');rec.textContent=!on?'入力オフ':s.recording?(s.take!==null?'⟲ Rewind ・ テイク保存中':'⟲ Rewind（直近5分）'):'Rewindオフ（設定→楽器入力）';rec.className='live-rec'+(on&&s.recording?' on':'');
+  const rec=this.$('live-rec');rec.textContent=!on?'入力オフ':s.recording?recordingLabel(s):'Rewindオフ（設定→楽器入力）';rec.className='live-rec'+(on&&s.recording?' on':'');
   const inMeter=this.$<HTMLMeterElement>('live-in-meter');inMeter.value=meterFill(s.inputPeak);inMeter.classList.toggle('clip',s.inputPeak>=0.98);
   const db=peakDb(s.inputPeak);this.$('live-in-db').textContent=db<=-60?'-∞':`${db.toFixed(0)} dB`;
   this.$<HTMLMeterElement>('live-out-meter').value=meterFill(s.monitorPeak);
-  const drops=dropsLabel(s.drops,s.sampleRate||48000);
   // The chosen device went away or came back: say so, and list what is there now.
   // Why the chosen device is not playing, else a passing remark (e.g. the ASIO driver was taken back).
   const message=s.deviceLost??s.deviceNotice??null;
   if(message!==this.lost){this.lost=message;this.$('live-note').textContent=this.lost??this.defaultNote();this.run(()=>this.refreshDevices());}
   this.$('live-reconnect').hidden=!s.deviceTaken;
-  this.$('live-latency').textContent=on?`遅延 ${latencyLabel(s.latency)} ・ ${s.backend==='asio'?'ASIO':'WASAPI'} ${s.output??''} / バッファ ${s.buffer}${drops?` ・ ${drops}`:''}${s.error?` ・ 録音エラー：${s.error}`:''}`:'';
+  // Only problems are shown here (recording errors, desktop audio).
+  this.$('live-latency').textContent=on?[s.error?`録音エラー：${s.error}`:'',s.desktopError??''].filter(Boolean).join(' ・ '):'';
   this.$<HTMLButtonElement>('live-take').textContent=s.take!==null?'保存を終了':'保存を開始';
   this.$<HTMLButtonElement>('live-take').classList.toggle('primary',s.take!==null);
   if(this.overview)this.draw();
@@ -251,7 +327,7 @@ export class LiveInputPanel{
   if(this.selected){const [a,b]=this.selected;const x=xAt(a,w,view);g.fillStyle=accent+'33';g.fillRect(x,0,xAt(b,w,view)-x,h);g.strokeStyle=accent;g.strokeRect(x+0.5,0.5,xAt(b,w,view)-x-1,h-1);}
   if(s.take!==null){const x=xAt(s.take,w,view);g.fillStyle='#ef746b';g.fillRect(x,0,2,h);}
   if(s.replay!==null){const x=xAt(s.replay,w,view);g.fillStyle=color('--text','#fff');g.fillRect(x,0,2,h);}
-  const sel=this.selected;this.$('live-sel').textContent=sel?`選択 ${agoLabel((s.timeline.end-sel[0])/rate)} 〜 ${agoLabel((s.timeline.end-sel[1])/rate)}（${durationLabel((sel[1]-sel[0])/rate)}）${songAt(o.marks,sel[0],rate)!==null?' ・ 譜面再生中に録音':''}`:'ドラッグで範囲を選択 ・ クリックでそこから再生 ・ ダブルクリックでフレーズを選択';
+  const sel=this.selected;this.$('live-sel').textContent=sel?`選択 ${agoLabel((s.timeline.end-sel[0])/rate)} 〜 ${agoLabel((s.timeline.end-sel[1])/rate)}（${durationLabel((sel[1]-sel[0])/rate)}）${songAt(o.marks,sel[0],rate)!==null?' ・ 譜面再生中に録音':''}`:'';
  }
 
  // Listening back and saving.
@@ -261,7 +337,7 @@ export class LiveInputPanel{
   return selection(s.timeline.end-30*(s.sampleRate||48000),s.timeline.end,s.timeline.oldest,s.timeline.end);
  }
  private async play(from?:number){
-  const s=this.status;if(!s)return;const r=from!==undefined?[from,s.timeline.end] as [number,number]:this.range();if(!r)return;
+  const s=this.status;if(!s)return;await this.flushLevels();const r=from!==undefined?[from,s.timeline.end] as [number,number]:this.range();if(!r)return;
   const withSong=this.$<HTMLInputElement>('live-song').checked;
   // A replay with the score waits for it to start fresh: stop it first.
   if(withSong)await this.o.song.pause();
@@ -271,10 +347,9 @@ export class LiveInputPanel{
   else if(withSong)this.o.message('この範囲は譜面の再生中に録音されていないため、録音だけ再生します。');
  }
  private extra(){return {amp:this.chain.nam?.name??null,plugins:this.chain.plugins.filter(p=>p.enabled).map(p=>p.name)};}
- private label(){return this.chain.nam?.name.split('·')[0].trim()??'';}
  private async refreshTakes(){
   let takes:{name:string;path:string;seconds?:number;amp?:string|null}[]=[];try{takes=await this.invoke('live_takes');}catch{return;}
-  this.$('live-take-list').innerHTML=takes.length?takes.slice(0,30).map(t=>`<li><span>${esc(t.name)}</span><small>${t.seconds?durationLabel(t.seconds):''}${t.amp?` ・ ${esc(String(t.amp))}`:''}</small><button type="button" data-reveal="${esc(t.path)}">フォルダで表示</button></li>`).join(''):'<li class="live-empty">まだありません</li>';
+  this.$('live-take-list').innerHTML=takes.length?takes.slice(0,30).map(t=>`<li><span>${esc(takeTitle(t.name))}</span><small>${t.seconds?durationLabel(t.seconds):''}${t.amp?` ・ ${esc(String(t.amp))}`:''}</small><button type="button" data-reveal="${esc(t.path)}">フォルダで表示</button></li>`).join(''):'<li class="live-empty">まだありません</li>';
  }
 
  private wire(){
@@ -290,10 +365,12 @@ export class LiveInputPanel{
   $<HTMLSelectElement>('live-channel').onchange=e=>this.run(()=>this.configure(readChannel((e.target as HTMLSelectElement).value)));
   $<HTMLSelectElement>('live-buffer').onchange=e=>this.run(()=>this.configure({buffer:Number((e.target as HTMLSelectElement).value)}));
   $<HTMLSelectElement>('live-link-mode').onchange=e=>this.run(()=>this.configure({linkMode:(e.target as HTMLSelectElement).value as LiveConfig['linkMode']}));
-  let levelTimer=0;const levels=()=>{window.clearTimeout(levelTimer);levelTimer=window.setTimeout(()=>this.run(()=>this.configure({})),120);};
+  const levels=()=>{window.clearTimeout(this.levelTimer);this.levelTimer=window.setTimeout(()=>this.run(()=>this.flushLevels()),120);};
   $<HTMLInputElement>('live-gain').oninput=e=>{const v=Number((e.target as HTMLInputElement).value);if(this.config)this.config.inputDb=v;$('live-gain-out').textContent=`${v>0?'+':''}${v} dB`;levels();};
   $<HTMLInputElement>('live-level').oninput=e=>{if(this.config)this.config.level=Number((e.target as HTMLInputElement).value);levels();};
-  $<HTMLInputElement>('live-wet').onchange=e=>this.run(()=>this.configure({recordWet:(e.target as HTMLInputElement).checked}));
+  $<HTMLInputElement>('live-score').onchange=e=>this.run(()=>this.configure({recordScore:(e.target as HTMLInputElement).checked}));
+  $<HTMLInputElement>('live-desktop-gain').oninput=e=>{const v=Number((e.target as HTMLInputElement).value);if(this.config)this.config.desktopGain=v;$('live-desktop-gain-out').textContent=`${Math.round(v*100)}%`;levels();};
+  $<HTMLInputElement>('live-desktop').onchange=e=>this.run(()=>this.configure({recordDesktop:(e.target as HTMLInputElement).checked}));
   $<HTMLInputElement>('live-monitor').onchange=e=>{if(this.config)this.config.monitor=(e.target as HTMLInputElement).checked;levels();};
   $<HTMLSelectElement>('live-nam').onchange=e=>{const id=(e.target as HTMLSelectElement).value;const model=this.models.find(m=>m.id===id);this.chain.nam=id?{model:id,name:model?.name??id}:null;if(!id)this.chain.tone={...defaultTone(),cabinet:this.chain.tone.cabinet};this.saveChain();this.run(()=>this.sendNam());};
   let toneTimer=0;const tone=()=>{this.saveChain();window.clearTimeout(toneTimer);toneTimer=window.setTimeout(()=>this.run(()=>this.sendTone()),60);};
@@ -319,10 +396,20 @@ export class LiveInputPanel{
   const a4=$<HTMLSelectElement>('tuner-a4');a4.value=store.get(A4_KEY)??'440';if(!a4.value)a4.value='440';a4.onchange=()=>{store.set(A4_KEY,a4.value);this.readings=[];};
   $('live-play').onclick=()=>this.run(()=>this.play());
   $('live-stop').onclick=()=>this.run(async()=>{await this.invoke('live_replay_stop');if(this.songPlaying){this.songPlaying=false;await this.o.song.pause();}});
-  $('live-save').onclick=()=>this.run(async()=>{const r=this.range();if(!r)return;const saved=await this.invoke<{path:string}>('live_save',{from:r[0],to:r[1],label:this.label(),extra:this.extra()});this.o.message(`保存しました：${saved.path}`);await this.refreshTakes();});
+  $('live-save').onclick=()=>this.run(async()=>{const r=this.range();if(!r)return;await this.flushLevels();const saved=await this.invoke<{path:string}>('live_save',{from:r[0],to:r[1],extra:this.extra()});this.o.message(`保存しました：${saved.path}`);await this.refreshTakes();});
   $('live-take').onclick=()=>this.run(async()=>{
-   if(this.status?.take!==null&&this.status?.take!==undefined){const r=await this.invoke<{path:string;seconds:number}|null>('live_take_stop');if(r)this.o.message(`保存しました（${durationLabel(r.seconds)}）：${r.path}`);await this.refreshTakes();return;}
-   await this.invoke('live_take_start',{back:Number($<HTMLSelectElement>('live-back').value),label:this.label(),extra:this.extra()});
+   if(this.status?.take!==null&&this.status?.take!==undefined){
+    try{
+     const r=await this.invoke<{path:string;seconds:number}|null>('live_take_stop');
+     if(r)this.o.message(`保存しました（${durationLabel(r.seconds)}）：${r.path}`);
+     else this.o.message('停止するテイクがありません。');
+    }finally{
+     // A partial save can leave a usable DI file even when stopping reports an error.
+     await this.refreshTakes();
+    }
+    return;
+   }
+   await this.invoke('live_take_start',{back:Number($<HTMLSelectElement>('live-back').value),extra:this.extra()});
   });
   // Two presses: the first explains (cable, volume), the second measures.
   let armed=0;
@@ -334,6 +421,26 @@ export class LiveInputPanel{
   });
   $('live-reconnect').onclick=()=>this.run(async()=>{await this.invoke('live_reconnect');this.$('live-reconnect').hidden=true;});
   $('live-folder').onclick=()=>this.run(()=>this.invoke('live_reveal',{path:null}));
+  const storage=$<HTMLDetailsElement>('live-storage'),confirmClear=$('live-storage-confirm');
+  const updateStorage=(clearClosed=false)=>this.run(async()=>{
+   const size=$('live-storage-size');
+   confirmClear.hidden=true;
+   const buttons=storage.querySelectorAll('button');
+   if(buttons[0].disabled)return;
+   buttons.forEach(button=>button.disabled=true);
+   size.textContent=clearClosed?'削除中…':'集計中…';
+   try{
+    const bytes=await this.invoke<number>('live_rewind_storage',{clearClosed});
+    const cap=this.config? ` / 上限 ${Math.max(100,this.config.diskMb)} MiB`:'';
+    size.textContent=`使用量 ${(bytes/1048576).toFixed(1)} MiB${cap}`;
+   }catch(e){size.textContent=`処理できませんでした：${String(e)}`;}
+   finally{buttons.forEach(button=>button.disabled=false);}
+  });
+  storage.ontoggle=()=>{confirmClear.hidden=true;if(storage.open)updateStorage();};
+  $('live-storage-refresh').onclick=()=>updateStorage();
+  $('live-storage-clear').onclick=()=>{confirmClear.hidden=false;$('live-storage-cancel').focus();};
+  $('live-storage-cancel').onclick=()=>{confirmClear.hidden=true;};
+  $('live-storage-delete').onclick=()=>{if(storage.open&&!confirmClear.hidden)updateStorage(true);};
   $('live-take-list').onclick=e=>{const b=(e.target as HTMLElement).closest<HTMLButtonElement>('button[data-reveal]');if(b)this.run(()=>this.invoke('live_reveal',{path:b.dataset.reveal}));};
   window.addEventListener('resize',()=>{if(this.dialog.open)this.draw();});
  }

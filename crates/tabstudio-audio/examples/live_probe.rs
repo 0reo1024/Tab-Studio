@@ -360,7 +360,7 @@ fn engine(o: &Options) -> Result<()> {
     println!("{:?} out \"{}\" in {:?} ({} ch) {} Hz buffer {} frames", info.backend, info.output_name, info.input_name, info.input_channels, info.sample_rate, info.buffer);
     let dir = std::env::temp_dir().join(format!("tabstudio-live-probe-{}", std::process::id()));
     let mut recorder = Recorder::new(RecorderConfig { dir: dir.clone(), takes: dir.join("takes"), rate: info.sample_rate, channels: 1, history_seconds: 300, segment_seconds: 300, disk_cap: 2 << 30 });
-    recorder.attach(parts.dry, parts.wet, Box::new(|| None));
+    recorder.attach(parts.dry, parts.wet, parts.back, Box::new(|| None));
     let send = |control: &mut tabstudio_audio::engine::Control, c: Command| { let mut c = Some(c); while let Some(cmd) = c.take() { if let Err(back) = control.send(cmd) { c = Some(back); std::thread::sleep(Duration::from_millis(1)); } } };
     send(&mut control, Command::Master(if o.monitor || o.ping > 0 { 1.0 } else { 0.0 }));
     send(&mut control, Command::Live(Some(parts.stage)));
@@ -430,7 +430,7 @@ fn engine(o: &Options) -> Result<()> {
             let (s2, info2, _) = opened?;
             streams = Some(s2);
             stats = info2.stats.clone();
-            recorder.attach(parts2.dry, parts2.wet, Box::new(|| None));
+            recorder.attach(parts2.dry, parts2.wet, parts2.back, Box::new(|| None));
             send(&mut control, Command::Live(Some(parts2.stage)));
             switched = Some((t.elapsed(), before, back2));
         }

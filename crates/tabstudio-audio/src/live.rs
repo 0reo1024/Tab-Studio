@@ -8,7 +8,9 @@
 //! - `LiveStage` runs inside the engine's output callback: takes the dry samples (keeping at
 //!   most `keep` frames waiting, so a drifting input clock cannot grow the delay), runs them
 //!   through the NAM amp and the insert chain, mixes the result into the output and, while
-//!   recording, pushes what was heard ("wet") 1:1 with the dry samples it consumed.
+//!   recording, pushes what was heard ("wet") 1:1 with the dry samples it consumed, and the
+//!   backing (the score as the engine played it, and/or the desktop's audio from a loopback
+//!   capture thread) the same way.
 //!   It also plays back history (`Replay`).
 //! The recorder thread (recorder.rs) owns the history and the files.
 use std::sync::Arc;
@@ -22,6 +24,11 @@ use crate::nam::NamStage;
 /// by a second without losing audio.
 pub const RECORD_RING: usize = 1 << 17;
 const MONITOR_RING: usize = 1 << 14;
+/// The desktop capture ring (stereo frames).
+const DESKTOP_RING: usize = 1 << 15;
+/// Desktop frames allowed to wait beyond a block (0.1 s at 48 kHz; loopback packets come
+/// every 10 ms): more means its clock runs ahead, and the oldest go.
+const DESKTOP_KEEP: usize = 4800;
 /// The latest input samples kept for the tuner (0.17 s at 48 kHz).
 pub const SCOPE_LEN: usize = 1 << 13;
 /// Silence (no input) for longer than this marks the input as stalled (frames).
@@ -52,6 +59,12 @@ pub struct LiveStatus {
     pub recording: AtomicBool,
     /// Also record what was heard (amp/plugin output); off: only the DI.
     pub record_wet: AtomicBool,
+    /// Also record the score as played (the engine's music bus) into the backing.
+    pub record_score: AtomicBool,
+    /// Also record the desktop's audio (what the capture thread brings) into the backing.
+    pub record_desktop: AtomicBool,
+    /// Gain (linear, f32 bits) for recorded desktop playback; originals stay unchanged.
+    pub desktop_gain: AtomicU32,
     /// Which input channel is the instrument (0-based).
     pub channel: AtomicU32,
     /// Input callbacks seen (a sign of life for the UI).
@@ -107,6 +120,7 @@ impl LiveStatus {
         status.ping_result.store(PING_NONE, Ordering::Relaxed);
 
         status.record_wet.store(true, Ordering::Relaxed);
+        status.desktop_gain.store(1f32.to_bits(), Ordering::Relaxed);
         Arc::new(status)
     }
     pub fn take_input_peak(&self) -> f32 {
@@ -222,6 +236,10 @@ pub struct Replay {
     /// The right side of a stereo dry recording (empty when mono).
     pub dry_r: Vec<f32>,
     pub wet: Vec<f32>,
+    /// The score recorded with it, interleaved stereo (empty: none), played along.
+    pub back: Vec<f32>,
+    /// Recorded desktop at its original level, independent from the score.
+    pub desktop: Vec<f32>,
     /// Timeline frame of dry[0].
     pub origin: u64,
     pub position: usize,
@@ -238,6 +256,17 @@ pub struct Replay {
 pub struct LiveStage {
     input: rtrb::Consumer<f32>,
     wet: rtrb::Producer<f32>,
+    /// The backing to the recorder (interleaved stereo).
+    back: rtrb::Producer<f32>,
+    desktop_record: rtrb::Producer<f32>,
+    /// The desktop's audio from the capture thread (interleaved stereo).
+    desktop: rtrb::Consumer<f32>,
+    /// This block's backing (score plus desktop), left and right.
+    back_l: Vec<f32>,
+    back_r: Vec<f32>,
+    /// This block's desktop audio (silence where none came), left and right.
+    desk_l: Vec<f32>,
+    desk_r: Vec<f32>,
     status: Arc<LiveStatus>,
     mix: LiveMix,
     gain: f32,
@@ -267,13 +296,17 @@ pub struct LiveStage {
 const WINDOW: usize = 24000;
 const MARGIN: usize = 32;
 
-/// The four ends of a live input: the tap for the input callback, the stage for the engine,
-/// and the recorder's two consumers (dry: `record_channels` interleaved, wet: mono).
+/// The ends of a live input: the tap for the input callback, the stage for the engine,
+/// the recorder's three consumers (dry: `record_channels` interleaved, wet: mono, back:
+/// stereo) and the desktop capture's producer (stereo).
 pub struct LiveParts {
     pub tap: InputTap,
     pub stage: Box<LiveStage>,
     pub dry: rtrb::Consumer<f32>,
     pub wet: rtrb::Consumer<f32>,
+    pub back: rtrb::Consumer<f32>,
+    pub desktop_record: rtrb::Consumer<f32>,
+    pub desktop: rtrb::Producer<f32>,
 }
 
 /// `keep`: input frames allowed to wait (about one input block plus one output block).
@@ -284,10 +317,20 @@ pub fn live_parts(status: Arc<LiveStatus>, keep: usize, max_block: usize, record
     let (monitor_tx, monitor_rx) = rtrb::RingBuffer::new(MONITOR_RING);
     let (dry_tx, dry_rx) = rtrb::RingBuffer::new(RECORD_RING * record_channels);
     let (wet_tx, wet_rx) = rtrb::RingBuffer::new(RECORD_RING);
+    let (back_tx, back_rx) = rtrb::RingBuffer::new(RECORD_RING * 2);
+    let (desktop_record_tx, desktop_record_rx) = rtrb::RingBuffer::new(RECORD_RING * 2);
+    let (desktop_tx, desktop_rx) = rtrb::RingBuffer::new(DESKTOP_RING * 2);
     let tap = InputTap { monitor: monitor_tx, record: dry_tx, record_channels, status: status.clone() };
     let stage = Box::new(LiveStage {
         input: monitor_rx,
         wet: wet_tx,
+        back: back_tx,
+        desktop_record: desktop_record_tx,
+        desktop: desktop_rx,
+        back_l: vec![0.0; max_block],
+        back_r: vec![0.0; max_block],
+        desk_l: vec![0.0; max_block],
+        desk_r: vec![0.0; max_block],
         status,
         mix: LiveMix::default(),
         gain: 1.0,
@@ -305,7 +348,7 @@ pub fn live_parts(status: Arc<LiveStatus>, keep: usize, max_block: usize, record
         noise: 0.0,
         click_next: false,
     });
-    LiveParts { tap, stage, dry: dry_rx, wet: wet_rx }
+    LiveParts { tap, stage, dry: dry_rx, wet: wet_rx, back: back_rx, desktop_record: desktop_record_rx, desktop: desktop_tx }
 }
 
 impl LiveStage {
@@ -318,8 +361,17 @@ impl LiveStage {
     /// `song_playing`: the score is playing this block (starts a replay waiting for it).
     pub fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32], frames: usize, song_playing: bool) {
         let frames = frames.min(self.left.len()).min(out_l.len()).min(out_r.len());
-        let status = &*self.status;
+        // Its own handle (an atomic increment): the helpers below borrow `self` mutably.
+        let status = self.status.clone();
+        let status = &*status;
         let recording = status.recording.load(Ordering::Relaxed) && status.record_wet.load(Ordering::Relaxed);
+        // 0. The desktop's audio (taken every block so it cannot pile up) and the backing:
+        // the music bus as it is now (before the monitor, any replay and the desktop are
+        // added) and/or the desktop.
+        let (score, desktop) = (status.record_score.load(Ordering::Relaxed), status.record_desktop.load(Ordering::Relaxed));
+        let backing = status.recording.load(Ordering::Relaxed);
+        self.take_desktop(frames, desktop);
+        self.take_backing(&out_l[..frames], &out_r[..frames], frames, score);
         // 1. Drop what waits beyond `keep` + this block (the input clock runs ahead).
         let waiting = self.input.slots();
         let allowed = self.keep + frames;
@@ -334,6 +386,9 @@ impl LiveStage {
                 for _ in 0..drop {
                     let _ = self.wet.push(0.0);
                 }
+            }
+            if backing {
+                self.push_back_silence(drop);
             }
         }
         // Steady surplus: what waited through a whole window (startup backlog, a faster
@@ -352,6 +407,9 @@ impl LiveStage {
                     for _ in 0..drop {
                         let _ = self.wet.push(0.0);
                     }
+                }
+                if backing {
+                    self.push_back_silence(drop);
                 }
             }
             self.min_surplus = usize::MAX;
@@ -419,10 +477,21 @@ impl LiveStage {
         if let Some(fx) = &mut self.fx {
             fx.process(l, r);
         }
-        // 4. What was heard goes to the recorder, one wet sample per dry sample taken.
+        // 4. What was heard goes to the recorder, one wet sample per dry sample taken; the
+        // backing likewise, one stereo frame per dry sample.
         if recording {
             for i in 0..taken.min(frames) {
                 let _ = self.wet.push(if self.mix.monitor { 0.5 * (l[i] + r[i]) } else { 0.0 });
+            }
+        }
+        if backing {
+            for i in 0..taken.min(frames) {
+                if self.back.slots() >= 2 && self.desktop_record.slots() >= 2 {
+                    let _ = self.back.push(self.back_l[i]);
+                    let _ = self.back.push(self.back_r[i]);
+                    let _ = self.desktop_record.push(self.desk_l[i]);
+                    let _ = self.desktop_record.push(self.desk_r[i]);
+                }
             }
         }
         // The round trip: the click comes back as input; it would reach the output now.
@@ -463,6 +532,18 @@ impl LiveStage {
         }
         if let Some(replay) = self.replay.as_mut().filter(|r| !r.wait_for_song) {
             let n = replay.dry.len().saturating_sub(replay.position).min(frames);
+            // The backing recorded with it (whatever the source).
+            for i in 0..n.min((replay.back.len() / 2).saturating_sub(replay.position)) {
+                let at = 2 * (replay.position + i);
+                out_l[i] += replay.back[at] * replay.gain;
+                out_r[i] += replay.back[at + 1] * replay.gain;
+            }
+            let desktop_gain = f32::from_bits(status.desktop_gain.load(Ordering::Relaxed));
+            for i in 0..n.min((replay.desktop.len() / 2).saturating_sub(replay.position)) {
+                let at = 2 * (replay.position + i);
+                out_l[i] += replay.desktop[at] * desktop_gain * replay.gain;
+                out_r[i] += replay.desktop[at + 1] * desktop_gain * replay.gain;
+            }
             replay.position += n;
         }
         raise(&status.monitor_peak, peak);
@@ -482,6 +563,58 @@ impl LiveStage {
             out_r[0] += 0.9;
         }
         self.produced += frames as u64;
+    }
+
+    /// Up to a block of desktop audio into `desk_l`/`desk_r` (what has not come is silence)
+    /// while `active` (recorded or heard). The ring is emptied down to DESKTOP_KEEP either
+    /// way, so audio from before a switch-on is not kept and a faster clock cannot add delay.
+    fn take_desktop(&mut self, frames: usize, active: bool) {
+        let (dl, dr) = (&mut self.desk_l[..frames], &mut self.desk_r[..frames]);
+        dl.fill(0.0);
+        dr.fill(0.0);
+        let waiting = self.desktop.slots() / 2;
+        let limit = if active { DESKTOP_KEEP + frames } else { 0 };
+        if waiting > limit {
+            if let Ok(chunk) = self.desktop.read_chunk((waiting - limit) * 2) {
+                chunk.commit_all();
+            }
+        }
+        if !active {
+            return;
+        }
+        let n = (self.desktop.slots() / 2).min(frames);
+        if let Ok(chunk) = self.desktop.read_chunk(n * 2) {
+            let (a, b) = chunk.as_slices();
+            for (i, frame) in a.chunks_exact(2).chain(b.chunks_exact(2)).enumerate() {
+                dl[i] = frame[0];
+                dr[i] = frame[1];
+            }
+            chunk.commit_all();
+        }
+    }
+
+    /// This block's recorded score, independent from the original desktop audio.
+    fn take_backing(&mut self, music_l: &[f32], music_r: &[f32], frames: usize, score: bool) {
+        let (bl, br) = (&mut self.back_l[..frames], &mut self.back_r[..frames]);
+        if score {
+            bl.copy_from_slice(&music_l[..frames]);
+            br.copy_from_slice(&music_r[..frames]);
+        } else {
+            bl.fill(0.0);
+            br.fill(0.0);
+        }
+    }
+
+    /// Silence into the backing for `frames` dry frames dropped unheard.
+    fn push_back_silence(&mut self, frames: usize) {
+        for _ in 0..frames {
+            if self.back.slots() >= 2 && self.desktop_record.slots() >= 2 {
+                let _ = self.back.push(0.0);
+                let _ = self.back.push(0.0);
+                let _ = self.desktop_record.push(0.0);
+                let _ = self.desktop_record.push(0.0);
+            }
+        }
     }
 
     /// True when a replay reached its end (the engine then retires it).
@@ -622,7 +755,7 @@ mod tests {
     #[test]
     fn a_replay_waiting_for_the_score_starts_on_the_block_the_score_starts() {
         let (mut p, status) = parts(64);
-        p.stage.replay = Some(Box::new(Replay { dry: vec![0.1; 1000], dry_r: Vec::new(), wet: Vec::new(), origin: 0, position: 0, looping: false, source: ReplaySource::Dry, gain: 1.0, wait_for_song: true }));
+        p.stage.replay = Some(Box::new(Replay { dry: vec![0.1; 1000], dry_r: Vec::new(), wet: Vec::new(), back: Vec::new(), desktop: Vec::new(), origin: 0, position: 0, looping: false, source: ReplaySource::Dry, gain: 1.0, wait_for_song: true }));
         let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
         p.stage.process(&mut l, &mut r, 128, false);
         assert!(l.iter().all(|v| *v == 0.0));
@@ -681,11 +814,95 @@ mod tests {
         let fill = vec![0.5f32; RECORD_RING * 2 + 3];
         small.tap.push(&fill, 1);
         assert_eq!(small.dry.slots() % 2, 0);
-        let replay = Replay { dry: vec![0.1; 100], dry_r: vec![0.3; 100], wet: vec![0.0; 100], origin: 0, position: 0, looping: false, source: ReplaySource::Dry, gain: 1.0, wait_for_song: false };
+        let replay = Replay { dry: vec![0.1; 100], dry_r: vec![0.3; 100], wet: vec![0.0; 100], back: Vec::new(), desktop: Vec::new(), origin: 0, position: 0, looping: false, source: ReplaySource::Dry, gain: 1.0, wait_for_song: false };
         p.stage.replay = Some(Box::new(replay));
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
         p.stage.process(&mut l, &mut r, 64, false);
         assert!((l[3] - 0.1).abs() < 1e-6 && (r[3] - 0.3).abs() < 1e-6, "{} {}", l[3], r[3]);
+    }
+
+    #[test]
+    fn the_backing_records_the_music_and_the_desktop_one_frame_per_dry_frame() {
+        let (mut p, status) = parts(64);
+        status.recording.store(true, Ordering::Relaxed);
+        let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+        // Both off: silent frames keep both source clocks aligned.
+        p.tap.push(&vec![0.1; 128], 1);
+        p.stage.process(&mut l, &mut r, 128, false);
+        assert_eq!(p.back.slots(), 256);
+        while let Ok(v) = p.back.pop() { assert_eq!(v, 0.0); }
+        while let Ok(v) = p.desktop_record.pop() { assert_eq!(v, 0.0); }
+        // Score: the music bus as it came in, not the monitor added to it.
+        status.record_score.store(true, Ordering::Relaxed);
+        p.tap.push(&vec![0.1; 128], 1);
+        let (mut l, mut r) = (vec![0.2; 128], vec![-0.2; 128]);
+        p.stage.process(&mut l, &mut r, 128, false);
+        assert_eq!(p.back.slots(), 256);
+        assert_eq!((p.back.pop().unwrap(), p.back.pop().unwrap()), (0.2, -0.2));
+        while p.back.pop().is_ok() {}
+        while p.desktop_record.pop().is_ok() {}
+        // Desktop: separate original audio; what has not come yet is silence.
+        status.record_desktop.store(true, Ordering::Relaxed);
+        for _ in 0..50 {
+            p.desktop.push(0.5).unwrap();
+            p.desktop.push(0.25).unwrap();
+        }
+        p.tap.push(&vec![0.1; 128], 1);
+        let (mut l, mut r) = (vec![0.2; 128], vec![0.2; 128]);
+        p.stage.process(&mut l, &mut r, 128, false);
+        let back: Vec<f32> = (0..256).map(|_| p.back.pop().unwrap()).collect();
+        assert_eq!(&back[..2], &[0.2, 0.2]);
+        let desktop: Vec<f32> = (0..256).map(|_| p.desktop_record.pop().unwrap()).collect();
+        assert_eq!(&desktop[..2], &[0.5, 0.25]);
+        assert_eq!(desktop[2 * 60], 0.0);
+        assert!((back[2 * 60] - 0.2).abs() < 1e-6);
+        // Changing the desktop fader preserves the original audio.
+        status.desktop_gain.store(0.5f32.to_bits(), Ordering::Relaxed);
+        for _ in 0..50 {
+            p.desktop.push(0.5).unwrap();
+            p.desktop.push(0.25).unwrap();
+        }
+        p.tap.push(&vec![0.1; 128], 1);
+        let (mut l, mut r) = (vec![0.2; 128], vec![0.2; 128]);
+        p.stage.process(&mut l, &mut r, 128, false);
+        let back: Vec<f32> = (0..256).map(|_| p.back.pop().unwrap()).collect();
+        assert_eq!(&back[..2], &[0.2, 0.2]);
+        let desktop: Vec<f32> = (0..256).map(|_| p.desktop_record.pop().unwrap()).collect();
+        assert_eq!(&desktop[..2], &[0.5, 0.25]);
+        status.desktop_gain.store(1f32.to_bits(), Ordering::Relaxed);
+        // Input dropped unheard (beyond keep) still gets its silent backing frames: the
+        // backing stays one frame per dry frame.
+        p.tap.push(&vec![0.1; 1000], 1);
+        p.stage.process(&mut l, &mut r, 128, false);
+        assert_eq!(p.back.slots() / 2, 1000 - 64);
+        // A desktop clock running ahead does not pile up.
+        while p.back.pop().is_ok() {}
+        for _ in 0..(DESKTOP_KEEP * 2) {
+            let _ = p.desktop.push(0.0);
+            let _ = p.desktop.push(0.0);
+        }
+        p.stage.process(&mut l, &mut r, 128, false);
+        assert!(p.desktop.slots() >= DESKTOP_RING * 2 - (DESKTOP_KEEP + 128) * 2 - 2);
+    }
+
+    #[test]
+    fn desktop_fader_changes_running_replay_without_changing_score_or_instrument() {
+        let (mut p, status) = parts(64);
+        p.stage.replay = Some(Box::new(Replay {
+            dry: vec![0.1; 1024], dry_r: Vec::new(), wet: Vec::new(),
+            back: (0..1024).flat_map(|_| [0.2, -0.2]).collect(),
+            desktop: (0..1024).flat_map(|_| [0.4, 0.6]).collect(),
+            origin: 0, position: 0, looping: false, source: ReplaySource::Dry,
+            gain: 1.0, wait_for_song: false,
+        }));
+        for gain in [1.0f32, 0.0, 0.5, 2.0] {
+            status.desktop_gain.store(gain.to_bits(), Ordering::Relaxed);
+            let (mut l, mut r) = (vec![0.0; 128], vec![0.0; 128]);
+            p.stage.process(&mut l, &mut r, 128, false);
+            assert!((l[10] - (0.3 + 0.4 * gain)).abs() < 1e-6);
+            assert!((r[10] - (-0.1 + 0.6 * gain)).abs() < 1e-6);
+        }
+        assert_eq!(p.stage.replay.as_ref().unwrap().position, 512);
     }
 
     #[test]
@@ -694,11 +911,19 @@ mod tests {
         let dry: Vec<f32> = vec![0.1; 1000];
         let wet: Vec<f32> = vec![0.3; 1000];
         for (source, expect) in [(ReplaySource::Wet, 0.3), (ReplaySource::Dry, 0.1), (ReplaySource::Reamp, 0.1)] {
-            p.stage.replay = Some(Box::new(Replay { dry: dry.clone(), dry_r: Vec::new(), wet: wet.clone(), origin: 5000, position: 0, looping: false, source, gain: 1.0, wait_for_song: false }));
+            p.stage.replay = Some(Box::new(Replay { dry: dry.clone(), dry_r: Vec::new(), wet: wet.clone(), back: Vec::new(), desktop: Vec::new(), origin: 5000, position: 0, looping: false, source, gain: 1.0, wait_for_song: false }));
             let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
             p.stage.process(&mut l, &mut r, 256, false);
             assert!((l[10] - expect).abs() < 1e-6, "{source:?} {}", l[10]);
             assert_eq!(status.replay_position(), Some(5000));
+        }
+        // The backing plays along with any source.
+        let back: Vec<f32> = (0..1000).flat_map(|_| [0.2, -0.2]).collect();
+        for (source, expect) in [(ReplaySource::Wet, 0.5), (ReplaySource::Dry, 0.3), (ReplaySource::Reamp, 0.3)] {
+            p.stage.replay = Some(Box::new(Replay { dry: dry.clone(), dry_r: Vec::new(), wet: wet.clone(), back: back.clone(), desktop: Vec::new(), origin: 5000, position: 0, looping: false, source, gain: 1.0, wait_for_song: false }));
+            let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+            p.stage.process(&mut l, &mut r, 256, false);
+            assert!((l[10] - expect).abs() < 1e-6 && (r[10] - (expect - 0.4)).abs() < 1e-6, "{source:?} {} {}", l[10], r[10]);
         }
         // Runs out at the end unless looping.
         let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);

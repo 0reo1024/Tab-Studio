@@ -34,6 +34,8 @@ tauri-plugin-dialog = "2"
 flate2 = "1"
 tabstudio-audio = { path = "../crates/tabstudio-audio" }
 tabstudio-fxlink = { path = "../crates/tabstudio-fxlink" }
+# The desktop audio ring handed between the live stage and its capture thread.
+rtrb = "0.4"
 rusty-leveldb = "3"
 base64 = "0.22"
 

@@ -1,6 +1,14 @@
 import test from 'node:test';
+import {recordingLabel} from '../src/live-input-model';
+test('Rewind identifies actual sources across restore, failure, reconnect and desktop-only stop',()=>{
+ const base={recording:true,take:null,scoreRequested:true,desktopRequested:true};
+ assert.match(recordingLabel(base),/他アプリ音待機/);
+ assert.match(recordingLabel({...base,desktopError:'failed',desktopRetrying:true}),/再接続待ち/);
+ assert.match(recordingLabel({...base,desktopActive:true}),/楽器＋譜面＋他アプリ音/);
+ assert.equal(recordingLabel({...base,desktopRequested:false,take:42}),'⟲ Rewind：楽器＋譜面 ・ テイク保存中');
+});
 import assert from 'node:assert/strict';
-import {agoLabel,bufferChoices,channelChoices,readChannel,durationLabel,dropsLabel,engineTone,frameAt,latencyLabel,meterFill,peakDb,phraseAt,readChain,selection,songAt,viewRange,xAt} from '../src/live-input-model';
+import {agoLabel,bufferChoices,channelChoices,readChannel,durationLabel,dropsLabel,engineTone,frameAt,latencyLabel,meterFill,peakDb,phraseAt,readChain,selection,songAt,takeTitle,viewRange,xAt} from '../src/live-input-model';
 test('the timeline shows the last five minutes and maps clicks to frames both ways',()=>{
  const rate=48000;assert.deepEqual(viewRange(10*rate,rate),[-290*rate,10*rate]);assert.deepEqual(viewRange(400*rate,rate),[100*rate,400*rate]);
  const view=viewRange(400*rate,rate);assert.equal(frameAt(0,1000,view),100*rate);assert.equal(frameAt(1000,1000,view),400*rate);assert.equal(frameAt(5000,1000,view),400*rate);
@@ -49,4 +57,7 @@ test('the channel menu offers each channel and the stereo pairs, and keeps the s
  assert.equal(channelChoices(4,2,true).find(o=>o.selected)?.value,'2s');
  assert.equal(channelChoices(1,0,true).filter(o=>o.value.endsWith('s')).length,0);
  assert.deepEqual(readChannel('2s'),{channel:2,stereo:true});assert.deepEqual(readChannel('3'),{channel:3,stereo:false});
+});
+test('a take is listed by when it was saved',()=>{
+ assert.equal(takeTitle('2026-11-27 03.07.20'),'2026/11/27 03:07:20');assert.equal(takeTitle('2026-11-27 03.07.20 (2)'),'2026/11/27 03:07:20 (2)');assert.equal(takeTitle('古い'),'古い');
 });

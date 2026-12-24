@@ -159,6 +159,7 @@ pub fn run() {
             commands::live_replay,
             commands::live_replay_stop,
             commands::live_take_start,
+            commands::live_rewind_storage,
             commands::live_take_stop,
             commands::live_save,
             commands::live_takes,

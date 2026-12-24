@@ -1,10 +1,14 @@
-.live-input{position:fixed;inset:auto 16px 16px auto;margin:0;width:min(920px,calc(100vw - 32px));max-height:calc(100vh - 80px);padding:0;overflow:hidden;display:none;flex-direction:column;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;box-shadow:0 12px 40px #0008;z-index:80}
+.live-input{position:fixed;inset:auto 16px 16px auto;margin:0;width:min(920px,calc(100vw - 32px));min-height:min(220px,calc(100vh - 80px));max-height:calc(100vh - 80px);padding:0;overflow:hidden;display:none;flex-direction:column;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;box-shadow:0 12px 40px #0008;z-index:80}
 .live-input[open]{display:flex}
-.live-input header{display:flex;align-items:center;gap:14px;padding:10px 14px;border-bottom:1px solid var(--line)}
+.live-resize{flex:0 0 10px;display:grid;place-items:center;cursor:ns-resize;touch-action:none;user-select:none}
+.live-resize::after{content:"";width:36px;height:2px;background:var(--muted)}
+.live-resize:is(:hover,:focus-visible,.dragging)::after{background:var(--accent)}
+.live-resize:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.live-input header{flex:none;display:flex;align-items:center;gap:14px;padding:10px 14px;border-bottom:1px solid var(--line)}
 .live-input h2{font-size:15px;margin:0}
 .live-rec{font-size:12px;color:var(--muted)}.live-rec.on{color:var(--accent);font-weight:600}
 .live-close{margin-left:auto;font-size:18px;padding:0 8px}
-.live-body{overflow:auto;padding:10px 14px 14px;display:flex;flex-direction:column;gap:10px;font-size:12px}
+.live-body{flex:1 1 auto;min-height:0;overflow:auto;padding:10px 14px 14px;display:flex;flex-direction:column;gap:10px;font-size:12px}
 .live-body section{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px}
 .live-body label{display:flex;align-items:center;gap:6px;color:var(--muted);white-space:nowrap}
 .live-body select{max-width:240px;padding:3px 5px;font-size:12px}
@@ -12,12 +16,9 @@
 .live-check{gap:4px}
 .live-note{margin:0;color:var(--notice,#ddb986);font-size:11px;min-height:0}.live-note:empty{display:none}
 .live-meter{display:flex;align-items:center;gap:6px;color:var(--muted)}.live-meter meter{width:150px;height:12px}.live-meter meter.clip{outline:1px solid #ef746b}.live-meter output{width:44px;font-variant-numeric:tabular-nums}
-.live-levels input[type=range]{width:120px}
 .live-latency-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.live-latency-row button{padding:2px 8px;font-size:11px}.live-latency-row output{font-size:11px;color:var(--accent)}
 .live-latency{margin:0;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}.live-latency:empty{display:none}
-.live-chain{border-top:1px solid var(--line);padding-top:10px;align-items:flex-start!important}
-.live-amp{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;flex:1 1 420px}.live-amp input[type=range]{width:70px}
-.live-plugins{display:flex;flex-direction:column;gap:4px;flex:1 1 300px;color:var(--muted)}
+.live-plugins{display:flex;flex-direction:column;gap:6px;color:var(--muted)}
 .live-plugins ol{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px}
 .live-plugins li{display:flex;align-items:center;gap:6px;color:var(--text)}.live-plugins li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .live-plugins li button{padding:1px 7px;font-size:11px}.live-plugins button[aria-pressed=false]{opacity:.6}
@@ -25,10 +26,12 @@
 .live-timeline{flex-direction:column;align-items:stretch!important;gap:6px!important;border-top:1px solid var(--line);padding-top:10px}
 .live-timeline-head{display:flex;gap:12px;align-items:baseline}.live-timeline-head>span{color:var(--muted);font-size:11px;flex:1}
 .live-timeline canvas{width:100%;height:120px;background:var(--field);border:1px solid var(--line);border-radius:4px;cursor:crosshair;touch-action:none}
-.live-transport{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.live-transport button{padding:4px 10px}.live-spacer{flex:1}
+.live-transport{display:flex;flex-direction:column;gap:6px}.live-transport button{padding:4px 10px}.live-spacer{flex:1}
 .live-takes summary{cursor:pointer;color:var(--muted)}.live-takes ul{margin:6px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:3px;max-height:140px;overflow:auto}
 .live-takes li{display:flex;gap:10px;align-items:center}.live-takes li span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.live-takes li small{color:var(--muted)}.live-takes li button{padding:1px 7px;font-size:11px}
-.live-pill{position:fixed;right:16px;bottom:40px;z-index:79;padding:5px 12px;border-radius:14px;font-size:12px;box-shadow:0 4px 14px #0006}
+.live-pill-group{position:fixed;right:16px;bottom:40px;z-index:79;display:flex;gap:6px;align-items:center;max-width:calc(100vw - 32px)}
+.live-pill-group button{padding:5px 12px;border-radius:14px;font-size:12px;box-shadow:0 4px 14px #0006}
+.live-pill-group button[hidden]{display:none}
 .live-pill.recording{color:var(--accent);border-color:var(--accent)}
 .live-pill[hidden]{display:none}
 .live-timeline-head button{padding:2px 10px;font-size:11px;align-self:center}
@@ -45,3 +48,42 @@
 .live-tuner.in-tune .tuner-note strong,.live-tuner.in-tune .tuner-needle{color:var(--accent);background:var(--accent)}
 .live-tuner.in-tune .tuner-note strong{background:none}
 .live-tuner.idle .tuner-note,.live-tuner.idle .tuner-needle{opacity:.35}
+#live-desktop-gain{width:90px}#live-desktop-gain-out{width:34px;font-variant-numeric:tabular-nums;font-size:11px;color:var(--muted)}
+
+/* Settings in three cards: connection and levels side by side (stacked when narrow),
+   then the tone (NAM, plugins) across; each card lines its labels up in one column. */
+.live-body{display:grid!important;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));align-items:start}
+.live-body>*:not(.live-device):not(.live-levels){grid-column:1/-1}
+.live-body section.live-card{display:flex;flex-direction:column;flex-wrap:nowrap;align-items:stretch;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:color-mix(in srgb,var(--field) 45%,transparent)}
+.live-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:24px}
+.live-card-head h3{margin:0;font-size:12px;font-weight:600;color:var(--text);letter-spacing:.04em}
+.live-card-head button{padding:3px 12px}
+.live-fields{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;align-items:center}
+.live-fields label{display:grid;grid-template-columns:subgrid;grid-column:1/-1}
+.live-body .live-fields select{max-width:none;width:100%}
+.live-level-grid{display:grid;grid-template-columns:auto minmax(0,1fr) 52px;gap:8px 12px;align-items:center}
+.live-level-grid>label,.live-level-grid>.live-meter{display:grid;grid-template-columns:subgrid;grid-column:1/-1}
+.live-level-grid meter,.live-level-grid input[type=range]{width:100%}
+.live-level-grid output{font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted);text-align:right;width:auto}
+.live-latency-row{margin-top:2px}
+.live-body section.live-chain{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px 24px;align-items:start}
+.live-chain>.live-card-head{grid-column:1/-1;margin-bottom:-4px}
+.live-amp{display:flex;flex-direction:column;gap:8px}
+.live-amp>label:first-child select{flex:1;max-width:none}
+.live-tones{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 12px}
+.live-tones label{flex-direction:column;align-items:stretch;gap:2px;font-size:11px}
+.live-tones input[type=range]{width:100%}
+.live-sub{color:var(--muted)}
+.live-plugins select{align-self:flex-start}
+.live-body section.live-device .live-asio{opacity:.8}
+
+/* ASIO logo beside the backend menu (the Steinberg guidelines want it where ASIO is chosen). */
+.live-backend-row{display:flex;align-items:center;gap:8px;min-width:0}.live-backend-row select{flex:1;min-width:0}
+.live-asio-logo{flex:none;background:#fff;border-radius:2px;padding:1px}
+/* Recording sources and the transport: one labelled row each, labels in one column. */
+.live-row-label{flex:none;width:3em;color:var(--muted);font-size:11px}
+.live-sources,.live-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+.live-row{gap:8px}
+.live-desktop-gain{margin-left:auto;gap:6px}
+.live-divider{width:1px;align-self:stretch;margin:2px 6px;background:var(--line)}
+.live-body #live-back{width:auto}

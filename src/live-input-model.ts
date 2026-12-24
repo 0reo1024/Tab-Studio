@@ -1,15 +1,24 @@
 /** Pure helpers for the instrument input panel (src/live-input.ts): timeline geometry,
  * labels and the saved chain. The engine side is src-tauri/src/live_input.rs. */
-export type LiveConfig={backend:'wasapi'|'asio';output:string|null;input:string|null;channel:number;stereo?:boolean;buffer:number;inputDb:number;level:number;monitor:boolean;diskMb:number;recordWet:boolean;linkMode?:'latency'|'stable'};
+export type LiveConfig={backend:'wasapi'|'asio';output:string|null;input:string|null;channel:number;stereo?:boolean;buffer:number;inputDb:number;level:number;monitor:boolean;diskMb:number;recordWet:boolean;recordScore?:boolean;recordDesktop?:boolean;desktopGain?:number;linkMode?:'latency'|'stable'};
 export type LiveDevice={backend:'wasapi'|'asio';name:string;inputs:number;outputs:number;sampleRate:number;bufferMin:number;bufferMax:number;bufferSizes?:number[];defaultInput:boolean;defaultOutput:boolean};
 export type LiveStatus={
+ desktopActive?:boolean;desktopRetrying?:boolean;desktopRequested?:boolean;scoreRequested?:boolean;
  enabled:boolean;recording:boolean;backend:string|null;output:string|null;input:string|null;inputChannels:number;buffer:number;fallback:string|null;sampleRate:number;
  inputPeak:number;monitorPeak:number;
  latency:{totalMs:number;driverInMs:number;driverOutMs:number;heldMs:number;pluginsMs:number;hiddenMs?:number;measured?:boolean};
  drops:{overflows:number;underruns:number;trimmed:number;recorder:number;fxLate:number;musicShort?:number;overloads:number};
- inputCallbacks:number;timeline:{oldest:number;end:number};take:number|null;replay:number|null;error:string|null;deviceLost:string|null;deviceTaken?:boolean;deviceNotice?:string|null;xruns:number;
+ inputCallbacks:number;timeline:{oldest:number;end:number};take:number|null;replay:number|null;error:string|null;desktopError?:string|null;deviceLost:string|null;deviceTaken?:boolean;deviceNotice?:string|null;xruns:number;
 };
 export type LiveOverview={dry:number[];wet:number[];phrases:[number,number][];marks:[number,number,number|null][];rate?:number};
+
+export function recordingLabel(s:Pick<LiveStatus,'recording'|'take'|'desktopActive'|'desktopRequested'|'desktopRetrying'|'desktopError'|'scoreRequested'>){
+ const sources=['楽器',s.scoreRequested?'譜面':'',s.desktopActive?'他アプリ音':''].filter(Boolean);
+ const label=s.recording?`⟲ Rewind：${sources.join('＋')}${s.take!==null?' ・ テイク保存中':''}`:'楽器入力';
+ if(s.desktopError)return label+(s.desktopRetrying?' ・ 他アプリ音取得失敗（再接続待ち）':' ・ 他アプリ音取得失敗');
+ if(!s.recording&&s.desktopActive)return label+' ・ 他アプリ音取得中';
+ return s.desktopRequested&&!s.desktopActive?label+' ・ 他アプリ音待機':label;
+}
 export type LiveTone={input:number;output:number;bass:number;mid:number;treble:number;cabinet:boolean};
 export type LivePlugin={path:string;name:string;enabled:boolean;state?:string};
 export type LiveChain={nam:{model:string;name:string}|null;tone:LiveTone;plugins:LivePlugin[]};
@@ -111,3 +120,6 @@ export function dropsLabel(d:LiveStatus['drops'],rate:number){
 
 /** The NAM knobs the engine gets: the panel's tone plus the model's loudness leveling. */
 export const engineTone=(tone:LiveTone,norm:number):LiveTone=>({...tone,output:tone.output+norm});
+
+/** A take's name ("2026-11-27 03.07.20", when it was saved) as a time to read. */
+export function takeTitle(name:string){return name.replace(/^(\d{4})-(\d\d)-(\d\d) (\d\d)\.(\d\d)\.(\d\d)/,'$1/$2/$3 $4:$5:$6');}

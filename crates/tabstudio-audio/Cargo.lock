@@ -1762,6 +1762,7 @@ dependencies = [
  "signalsmith-stretch",
  "symphonia",
  "tabstudio-fxlink",
+ "wasapi",
  "wasmtime",
  "windows",
  "windows-sys 0.59.0",
@@ -1901,6 +1902,19 @@ checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "wasapi"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58b35dbcb6fae6fbaba9f6f52a22686bb405978ee112ed6eb33d98bd63c97583"
+dependencies = [
+ "log",
+ "num-integer",
+ "thiserror 2.0.21",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

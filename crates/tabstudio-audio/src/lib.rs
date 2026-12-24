@@ -16,5 +16,6 @@ pub mod nam;
 pub mod pool;
 pub mod live;
 pub mod recorder;
+pub mod desktop;
 pub mod device;
 pub mod backing;

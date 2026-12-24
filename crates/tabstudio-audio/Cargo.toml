@@ -24,6 +24,7 @@ tabstudio-fxlink = { path = "../tabstudio-fxlink" }
 wasmtime = { version = "49", default-features = false, features = ["cranelift", "runtime", "std", "gc", "gc-null"] }
 
 [target.'cfg(windows)'.dependencies]
+wasapi = "0.27"
 windows-sys = { version = "0.59", features = ["Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Foundation"] }
 
 [dev-dependencies]
